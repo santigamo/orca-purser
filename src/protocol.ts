@@ -33,6 +33,27 @@ export type AskRow = {
   at: number
 }
 
+export type RemoteStatus = 'connecting' | 'connected' | 'offline' | 'unauthorized'
+
+/** A secret stored on a server's purserd: its name and where it applies, never its value. */
+export type RemoteSecret = { name: string; project: Project | null; short: boolean; updatedAt: number }
+
+/** An agent on a server ran `purser need`; `project.key` is a folder on that server. */
+export type RemoteAsk = { id: string; name: string; reason: string; from: string; project: Project | null; at: number }
+
+/** A server running purserd that this panel is paired with. Its secrets stay on it. */
+export type RemoteServer = {
+  id: string
+  name: string
+  url: string
+  /** Found through a server paired in Orca, rather than paired here with a code. */
+  discovered: boolean
+  status: RemoteStatus
+  problem: string | null
+  secrets: RemoteSecret[]
+  asks: RemoteAsk[]
+}
+
 /** One file Purser can write for agents started outside Orca. */
 export type SetupItem = {
   id: 'cli' | 'skill-claude' | 'skill-agents'
@@ -50,6 +71,8 @@ export type PurserState = {
   currentProject: Project | null
   /** Whether the local socket the `purser` command talks to is up. */
   serving: boolean
+  /** Servers whose agents ask here; what is stored on them stays on them. */
+  remotes: RemoteServer[]
 }
 
 declare module 'orca' {
@@ -60,6 +83,15 @@ declare module 'orca' {
     'secret.update': { input: { id: string; value?: string; project?: Project | null }; output: PurserState }
     'secret.delete': { input: { id: string }; output: PurserState }
     'ask.decline': { input: { id: string }; output: PurserState }
+    /** `code` is what `purser pair` prints on the server. */
+    'remote.add': { input: { name: string; code: string }; output: PurserState }
+    'remote.remove': { input: { id: string }; output: PurserState }
+    /** Looks again for servers paired in Orca that run purserd. */
+    'remote.discover': { output: PurserState }
+    /** Stores on the server; the value is not kept here. */
+    'remote.secret.save': { input: { remoteId: string; name: string; value: string; project: Project | null }; output: PurserState }
+    'remote.secret.delete': { input: { remoteId: string; name: string; project: Project | null }; output: PurserState }
+    'remote.ask.decline': { input: { remoteId: string; id: string }; output: PurserState }
   }
   interface PluginPanelEvents {
     /** Posted to every open panel after anything in the state changes. */

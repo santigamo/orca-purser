@@ -1,0 +1,18 @@
+[Unit]
+Description=Purser: secrets for agents without showing them (purserd)
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env node %h/.purser/app/daemon/purserd.mjs
+# The ssh host the person uses to reach this account, for the `purser set` hint. install.sh sets it.
+Environment=PURSER_SSH_HOST=localhost
+# The private address (Tailscale) where the Purser panel of Orca connects. install.sh --listen sets it.
+Environment=PURSER_LISTEN=
+# The Tailscale login whose untagged devices may connect, instead of a token. install.sh --trust-login sets it.
+Environment=PURSER_TRUST_LOGIN=
+UMask=0077
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

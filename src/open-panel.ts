@@ -8,10 +8,10 @@ import { delimiter, dirname, join } from 'node:path'
 
 const PANEL = 'purser'
 
-type Run = (args: string[]) => Promise<{ ok: boolean; result?: unknown }>
+export type Run = (args: string[]) => Promise<{ ok: boolean; result?: unknown }>
 
 /** The `orca` next to the Orca running this worker (it is Orca's own binary), then PATH. */
-async function findOrca(env = process.env, execPath = process.execPath): Promise<string | null> {
+export async function findOrca(env = process.env, execPath = process.execPath): Promise<string | null> {
   if (env.PURSER_ORCA_CLI) return env.PURSER_ORCA_CLI
   const app = execPath.includes('.app/Contents/')
     ? join(execPath.slice(0, execPath.indexOf('.app/Contents/') + '.app/Contents/'.length), 'Resources', 'bin')
@@ -26,7 +26,7 @@ async function findOrca(env = process.env, execPath = process.execPath): Promise
   return null
 }
 
-function runner(cli: string): Run {
+export function runner(cli: string): Run {
   return (args) =>
     new Promise((resolve) => {
       execFile(cli, [...args, '--json'], { timeout: 10_000, windowsHide: true }, (_error, stdout) => {

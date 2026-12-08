@@ -56,6 +56,43 @@ Claude Code and Codex agent Orca starts afterwards already knows how to use it.
   installs a `purser` command into `~/.local/bin` and a skill into `~/.claude/skills` and
   `~/.agents/skills`; "Purser: Remove setup for agents outside Orca" undoes it.
 
+## On a server without a screen (purserd)
+
+Orca's headless server (`orca serve`) does not run plugins, so agents on a remote machine get
+no Purser from the plugin. `purserd` is a small daemon for that machine: the same `purser`
+command, with secrets kept on the server itself, never on your computer.
+
+On the server, from a copy of this repository:
+
+```
+git clone https://github.com/santigamo/orca-purser && cd orca-purser
+sh daemon/install.sh my-server --listen 100.88.0.12:7461 --trust-login me@example.com
+```
+
+`my-server` is the name you `ssh` to from your computer, `100.88.0.12` the server's Tailscale
+address and `me@example.com` your Tailscale login.
+
+- **Storage.** An AES-256-GCM file in `~/.purser/vault.enc`, its key beside it in `vault.key`
+  (both `0600`). There is no OS key store on a server, so this guards against copies of the
+  vault on its own, not against someone with your user on the server.
+- **Answering from Orca.** The Purser panel on your computer shows the server's keys (names
+  only) and its agents' requests, and lets you paste, replace, delete or decline. Values go to
+  the server and are not kept on your computer; nothing over the network can read one back.
+- **Finding the server.** With `--trust-login`, `purserd` asks Tailscale who is calling and only
+  takes untagged devices of that login, so there is nothing to pair: the panel looks at the
+  servers you paired in Orca whose address is a Tailscale IP (`100.64.0.0/10`, not a MagicDNS
+  name) and tries port `7461`. Tag your servers in Tailscale, or another server of yours would
+  count as one of your devices. Without `--trust-login`, run `purser pair` on the server and
+  paste the code it prints with "Pair a server by code" in the panel.
+- **Without the panel.** When Orca is not open, `purser need` gives the agent a command for you
+  to run: `ssh -t my-server .local/bin/purser set NAME`, which reads the value hidden.
+- **Agents.** The command goes to `~/.local/bin/purser` (the installer does not touch your shell
+  profile, so put that folder on the agents' `PATH`). The installer adds a skill to
+  `~/.claude/skills` and `~/.agents/skills`, and a Claude Code hook that stops `$NAME` used
+  outside `purser run` (backup of your settings in `settings.json.before-purser`).
+
+Needs Linux with systemd user services (lingering enabled) and Node 20 or later. No root.
+
 ## What it does not protect against
 
 Purser keeps keys out of the chat and the transcript, and on screen only while you ask to see
@@ -67,7 +104,7 @@ accidents, not against a hostile agent.
 
 Orca 1.4.248 or later on macOS or Linux, with an OS key store (the macOS Keychain, or libsecret
 such as GNOME Keyring). Node.js on the agent's PATH, or none: the command falls back to the Node
-inside Orca. Tested on macOS. Windows and agents on SSH hosts are not covered yet.
+inside Orca. Tested on macOS, and `purserd` on Debian. Windows is not covered yet.
 
 ## Develop
 

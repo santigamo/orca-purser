@@ -4,9 +4,11 @@ import { randomUUID } from 'node:crypto'
 import type { Server } from 'node:net'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { withInstructions } from './launch'
-import { panelOpener } from './open-panel'
+import { pairedServers, probe, PURSER_PORT } from './discover'
+import { findOrca, panelOpener, runner } from './open-panel'
 import { cleanValue, nameProblem, normalizeName, referencesName } from './names'
-import type { AskRow, Project, PurserState } from './protocol'
+import type { AskRow, Project, PurserState, RemoteServer } from './protocol'
+import { parseConnectionCode, RemoteLink, type RemoteConfig } from './remote'
 import { serve, stop, type Request } from './server'
 import { home, installSetup, launcherPath, refreshLauncher, removeSetup, setupState, socketPath } from './setup'
 import { Store } from './store'
@@ -18,6 +20,11 @@ type Ask = AskRow & { settle: Set<(outcome: 'provided' | 'declined') => void> }
 const SHELL_TOOLS = new Set(['Bash', 'bash', 'shell', 'exec_command', 'local_shell'])
 
 let shutdown: (() => Promise<void>) | null = null
+
+const REMOTES = 'remotes'
+/** How often Orca's paired servers are checked for purserd, besides at start. */
+const DISCOVER_EVERY_MS = 5 * 60_000
+const remoteTokenKey = (id: string): string => `remote:${id}`
 
 function invalid(message: string): Error {
   return Object.assign(new Error(message), { code: 'invalid_params' })
@@ -39,6 +46,20 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let protection: PurserState['protection'] = 'os-keyring'
   let currentProject: Project | null = null
   const openPanel = panelOpener((message) => orca.log(message))
+  const links = new Map<string, RemoteLink>()
+  /** Asks from servers already announced, so a reconnect does not notify again. */
+  const announced = new Set<string>()
+
+  function remoteRows(): RemoteServer[] {
+    return [...links.values()].map((link) => ({
+      ...link.config,
+      discovered: link.config.discovered === true,
+      status: link.status,
+      problem: link.problem,
+      secrets: link.snapshot?.secrets ?? [],
+      asks: link.snapshot?.asks ?? []
+    }))
+  }
 
   async function state(): Promise<PurserState> {
     await store.ready()
@@ -47,7 +68,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       secrets: store.rows(),
       asks: [...asks.values()].map(({ settle: _settle, ...row }) => row).sort((a, b) => a.at - b.at),
       currentProject,
-      serving: server !== null
+      serving: server !== null,
+      remotes: remoteRows()
     }
   }
 
@@ -55,14 +77,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   async function changed(): Promise<PurserState> {
     const next = await state()
     orca.panels.post('state.changed', next)
-    const waiting = next.asks.length
+    const names = [...next.asks.map((ask) => ask.name), ...next.remotes.flatMap((remote) => remote.asks.map((ask) => `${ask.name} (${remote.name})`))]
+    const waiting = names.length
     void orca.host
       .call('statusBar.update', {
         id: 'purser',
         text: waiting ? `Purser: ${waiting} waiting` : 'Purser',
         tone: waiting ? 'warning' : 'neutral',
         tooltip: waiting
-          ? `An agent is waiting for ${next.asks.map((ask) => ask.name).join(', ')}. Open the Purser panel.`
+          ? `An agent is waiting for ${names.join(', ')}. Open the Purser panel.`
           : `Purser: ${next.secrets.length} ${next.secrets.length === 1 ? 'secret' : 'secrets'} stored`
       })
       .catch(() => undefined)
@@ -139,13 +162,159 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   })
 
   orca.commands.register('purser.status', async () => {
-    const { secrets, asks: waiting } = await state()
+    const { secrets, asks: local, remotes } = await state()
+    const waiting = [...local, ...remotes.flatMap((remote) => remote.asks.map((ask) => ({ ...ask, name: `${ask.name} (${remote.name})` })))]
     const stored = secrets.length
       ? `Stored: ${secrets.map((secret) => secret.name).join(', ')}.`
       : 'Nothing stored yet. Open the Purser panel in the right sidebar to add a secret.'
     return waiting.length
       ? `${stored} Waiting for you in the Purser panel: ${waiting.map((ask) => ask.name).join(', ')}.`
       : stored
+  })
+
+  // --- Servers running purserd ------------------------------------------------------------
+
+  function linkFor(id: unknown): RemoteLink {
+    const link = links.get(String(id))
+    if (!link) throw invalid('That server is no longer paired.')
+    return link
+  }
+
+  /** New asks from a server get the same notice and panel as local ones. */
+  function onRemoteChange(link: RemoteLink): void {
+    if (!links.has(link.config.id)) return
+    const open = new Set((link.snapshot?.asks ?? []).map((ask) => `${link.config.id}:${ask.id}`))
+    // Answered or gone asks are forgotten, so the set only holds what is open now.
+    if (link.status === 'connected') {
+      for (const key of announced) if (key.startsWith(`${link.config.id}:`) && !open.has(key)) announced.delete(key)
+    }
+    for (const ask of link.snapshot?.asks ?? []) {
+      const key = `${link.config.id}:${ask.id}`
+      if (announced.has(key)) continue
+      announced.add(key)
+      void orca.host
+        .call('notifications.show', {
+          title: `${ask.from} on ${link.config.name} needs ${ask.name}`,
+          body: ask.reason ? `${ask.reason} Paste it in the Purser panel.` : 'Paste it in the Purser panel.'
+        })
+        .catch(() => undefined)
+      void openPanel()
+    }
+    void changed().catch(() => undefined)
+  }
+
+  function startLink(config: RemoteConfig, token: string | null): void {
+    links.get(config.id)?.stop()
+    const link = new RemoteLink(config, token, onRemoteChange)
+    links.set(config.id, link)
+    link.start()
+  }
+
+  async function saveRemotes(): Promise<void> {
+    // Found ones are found again at every start; only servers paired with a code are kept.
+    await orca.storage.set(REMOTES, [...links.values()].filter((link) => !link.config.discovered).map((link) => link.config))
+  }
+
+  /**
+   * Servers paired in Orca that run purserd, shown without pairing anything here. One that is
+   * no longer paired in Orca disappears. A server already paired with a code is left alone.
+   */
+  let discovering: Promise<void> | null = null
+  /** Set by deactivate: a search still running must not start links after it. */
+  let stopped = false
+  function discover(): Promise<void> {
+    discovering ??= (async () => {
+      const cli = await findOrca()
+      if (!cli) {
+        orca.log(`no orca command found next to ${process.execPath} or on PATH; servers paired in Orca are not looked for`)
+        return
+      }
+      // Loopback only in tests: on a real machine those endpoints are SSH tunnels elsewhere.
+      const servers = await pairedServers(runner(cli), { allowLoopback: process.env.PURSER_DISCOVER_LOOPBACK === '1' })
+      // Orca did not answer this time: keep what is connected rather than drop it.
+      if (!servers) orca.log(`${cli} environment list did not answer; keeping the servers already found`)
+      if (!servers || stopped) return
+      const port = Number(process.env.PURSER_REMOTE_PORT) || PURSER_PORT
+      const seen = new Set<string>()
+      for (const server of servers) {
+        const id = `env:${server.envId}`
+        seen.add(id)
+        const known = links.get(id)
+        if (known) {
+          known.config.name = server.name
+          continue
+        }
+        const url = `http://${server.ip}:${port}`
+        if ([...links.values()].some((link) => link.config.url === url)) continue
+        const found = await probe(url)
+        orca.log(`${server.name} (${url}): ${found === 'yes' ? 'purserd, trusts this computer' : found === 'refused' ? 'purserd, does not trust this computer' : found === 'token' ? 'purserd, wants a pairing code' : 'no purserd'}`)
+        if (stopped) return
+        if (found === 'yes' || found === 'refused') startLink({ id, name: server.name, url, discovered: true }, null)
+      }
+      for (const [id, link] of links) {
+        if (link.config.discovered && !seen.has(id)) {
+          link.stop()
+          links.delete(id)
+          for (const key of announced) if (key.startsWith(`${id}:`)) announced.delete(key)
+        }
+      }
+      await changed()
+    })()
+      .catch((error: unknown) => orca.log(`could not look for servers: ${String(error)}`))
+      .finally(() => {
+        discovering = null
+      })
+    return discovering
+  }
+
+  orca.panels.handle('remote.add', async ({ name: rawName, code }) => {
+    const parsed = parseConnectionCode(typeof code === 'string' ? code : '')
+    if (!parsed) {
+      throw invalid('Paste the whole line that purser pair prints on the server (purserd+http://…#…). Only private addresses, such as Tailscale ones, are accepted.')
+    }
+    if (protection === 'unavailable') throw invalid('This machine has no key store to keep the server token in.')
+    const name = (typeof rawName === 'string' ? rawName.trim() : '').slice(0, 60) || new URL(parsed.url).hostname
+    if ([...links.values()].some((link) => link.config.url === parsed.url)) throw invalid(`${parsed.url} is already paired.`)
+    const config = { id: randomUUID(), name, url: parsed.url }
+    await orca.secrets.set(remoteTokenKey(config.id), parsed.token)
+    startLink(config, parsed.token)
+    await saveRemotes()
+    return changed()
+  })
+
+  orca.panels.handle('remote.remove', async ({ id }) => {
+    const link = linkFor(id)
+    if (link.config.discovered) throw invalid(`${link.config.name} comes from the servers paired in Orca; it goes away when you unpair it there.`)
+    link.stop()
+    links.delete(link.config.id)
+    for (const key of announced) if (key.startsWith(`${link.config.id}:`)) announced.delete(key)
+    await orca.secrets.delete(remoteTokenKey(link.config.id))
+    await saveRemotes()
+    return changed()
+  })
+
+  orca.panels.handle('remote.secret.save', async ({ remoteId, name: rawName, value: rawValue, project }) => {
+    const link = linkFor(remoteId)
+    const name = checkedName(rawName)
+    const value = cleanValue(typeof rawValue === 'string' ? rawValue : '')
+    if (!value) throw invalid('Paste the value to store.')
+    await link.call('/set', { name, value, project: checkedProject(project) })
+    return changed()
+  })
+
+  orca.panels.handle('remote.secret.delete', async ({ remoteId, name, project }) => {
+    await linkFor(remoteId).call('/unset', { name: checkedName(name), project: checkedProject(project) })
+    return changed()
+  })
+
+  orca.panels.handle('remote.discover', async () => {
+    await discover()
+    return state()
+  })
+
+  orca.panels.handle('remote.ask.decline', async ({ remoteId, id }) => {
+    await linkFor(remoteId).call('/decline', { id: String(id) })
+    return changed()
   })
 
   // --- The `purser` command ----------------------------------------------------------------
@@ -255,6 +424,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     .then((result) => result.status)
     .catch(() => 'os-keyring' as const)
   await store.ready().catch((error: unknown) => orca.log(`could not read stored secrets: ${String(error)}`))
+  const paired = await orca.storage.get(REMOTES).catch(() => null)
+  for (const config of Array.isArray(paired) ? (paired as RemoteConfig[]) : []) {
+    const token = await orca.secrets.get(remoteTokenKey(config.id)).catch(() => null)
+    if (token && config?.id && config.url) startLink(config, token)
+  }
+  void discover()
+  const discoverTimer = setInterval(() => void discover(), DISCOVER_EVERY_MS)
+  discoverTimer.unref?.()
   await refreshLauncher().catch((error: unknown) => orca.log(`could not write the purser launcher: ${String(error)}`))
   server = await serve(socket, handle, (message) => orca.log(message)).catch((error: unknown) => {
     orca.log(`could not open ${socket}: ${String(error)}`)
@@ -264,6 +441,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   void changed().catch(() => undefined)
 
   shutdown = async () => {
+    stopped = true
+    clearInterval(discoverTimer)
+    for (const link of links.values()) link.stop()
+    links.clear()
     for (const ask of asks.values()) for (const done of ask.settle) done('declined')
     asks.clear()
     await stop(server, socket)

@@ -3,6 +3,7 @@
 // the plugin's encrypted secrets, and forgets it after a few seconds.
 import {
   atom,
+  Badge,
   Box,
   Button,
   Callout,
@@ -27,7 +28,7 @@ import {
   type PanelContext
 } from 'orca'
 import { cleanValue, nameProblem, normalizeName } from './names'
-import type { AskRow, Project, PurserState, SecretRow } from './protocol'
+import type { AskRow, Project, PurserState, RemoteAsk, RemoteSecret, RemoteServer, RemoteStatus, SecretRow } from './protocol'
 
 /** How long a shown value stays on screen. */
 export const SHOW_SECONDS = 10
@@ -49,6 +50,21 @@ const editing = atom<{ id: string; value: string; scope: string } | null>(null)
 const shown = atom<{ id: string; value: string } | null>(null)
 /** A delete waits for a second press on the same row. */
 const confirmDelete = atom<string | null>(null)
+
+// Servers running purserd. Same rule: a reload drops anything typed.
+const remoteAskValues = atom<Record<string, string>>({})
+const remoteAskScopes = atom<Record<string, string>>({})
+/** The server whose add form is open. */
+const remoteAdding = atom<string | null>(null)
+const remoteNewName = atom('')
+const remoteNewValue = atom('')
+const remoteNewScope = atom<string | null>(null)
+/** The remote secret whose value is being replaced: `${remoteId}|${scope}|${name}`. */
+const replacing = atom<{ key: string; value: string } | null>(null)
+const pairing = atom(false)
+const pairName = atom('')
+const pairCode = atom('')
+const confirmUnpair = atom<string | null>(null)
 
 let hideTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -208,6 +224,341 @@ function AskCard({ ask, current }: { ask: AskRow; current: PurserState }) {
           </Button>
           <Button tone="accent" size="sm" disabled={!cleanValue(value) || read(busy)} onPress={() => answer(ask, current)}>
             Save
+          </Button>
+        </Row>
+      </Stack>
+    </Box>
+  )
+}
+
+// --- Servers -------------------------------------------------------------------------------
+
+const STATUS: Record<RemoteStatus, { label: string; tone: 'success' | 'warning' | 'danger' | 'neutral' }> = {
+  connected: { label: 'Connected', tone: 'success' },
+  connecting: { label: 'Connecting', tone: 'neutral' },
+  offline: { label: 'Offline', tone: 'warning' },
+  unauthorized: { label: 'Not allowed', tone: 'danger' }
+}
+
+/** Projects on a server, from what is stored there and what its agents ask. Keys are its folders. */
+function remoteProjects(remote: RemoteServer): Project[] {
+  const byKey = new Map<string, Project>()
+  for (const project of [...remote.asks.map((ask) => ask.project), ...remote.secrets.map((row) => row.project)]) {
+    if (project && !byKey.has(project.key)) byKey.set(project.key, project)
+  }
+  return [...byKey.values()]
+}
+
+/** Every option names the server: a remote answer can only ever be stored on it. */
+function remoteScopeOptions(remote: RemoteServer, preferred: Project | null) {
+  const projects = remoteProjects(remote)
+  const ordered = preferred ? [preferred, ...projects.filter((project) => project.key !== preferred.key)] : projects
+  return [
+    ...ordered.map((project) => ({ value: project.key, label: `Only ${project.name} on ${remote.name}` })),
+    { value: GLOBAL, label: `Every project on ${remote.name}` }
+  ]
+}
+
+const remoteProjectFor = (scope: string, remote: RemoteServer): Project | null =>
+  scope === GLOBAL ? null : (remoteProjects(remote).find((project) => project.key === scope) ?? null)
+
+const askKey = (remote: RemoteServer, ask: RemoteAsk): string => `${remote.id}:${ask.id}`
+const rowKey = (remote: RemoteServer, row: RemoteSecret): string => `${remote.id}|${scopeOf(row.project)}|${row.name}`
+
+async function answerRemote(remote: RemoteServer, ask: RemoteAsk): Promise<void> {
+  const key = askKey(remote, ask)
+  const value = cleanValue(read(remoteAskValues)[key] ?? '')
+  if (!value) return
+  const project = remoteProjectFor(read(remoteAskScopes)[key] ?? scopeOf(ask.project), remote)
+  if (await act(() => plugin.request('remote.secret.save', { remoteId: remote.id, name: ask.name, value, project }))) {
+    update(remoteAskValues, ({ [key]: _done, ...rest }) => rest)
+    update(remoteAskScopes, ({ [key]: _done, ...rest }) => rest)
+  }
+}
+
+function closeRemoteForm(): void {
+  set(remoteAdding, null)
+  set(remoteNewName, '')
+  set(remoteNewValue, '')
+  set(remoteNewScope, null)
+}
+
+async function saveRemoteNew(remote: RemoteServer): Promise<void> {
+  const name = normalizeName(read(remoteNewName))
+  const value = cleanValue(read(remoteNewValue))
+  if (nameProblem(name) || !value) return
+  const project = remoteProjectFor(read(remoteNewScope) ?? GLOBAL, remote)
+  if (await act(() => plugin.request('remote.secret.save', { remoteId: remote.id, name, value, project }))) closeRemoteForm()
+}
+
+async function pair(): Promise<void> {
+  const code = read(pairCode).trim()
+  if (!code) return
+  if (await act(() => plugin.request('remote.add', { name: read(pairName), code }))) {
+    set(pairing, false)
+    set(pairName, '')
+    set(pairCode, '')
+  }
+}
+
+function RemoteAskCard({ remote, ask }: { remote: RemoteServer; ask: RemoteAsk }) {
+  const key = askKey(remote, ask)
+  const value = read(remoteAskValues)[key] ?? ''
+  const scope = read(remoteAskScopes)[key] ?? scopeOf(ask.project)
+  return (
+    <Box border="warning" radius="md" padding="sm" background="card">
+      <Stack gap="sm">
+        <Row gap="xs" align="center">
+          <Badge tone="warning">{remote.name}</Badge>
+          <Text size="sm">{`${ask.from} is waiting for`}</Text>
+        </Row>
+        <Text weight="semibold">
+          <Code>{ask.name}</Code>
+        </Text>
+        {ask.reason ? (
+          <Text size="sm" muted>
+            {ask.reason}
+          </Text>
+        ) : null}
+        <Text size="xs" muted>{`Stored on ${remote.name} only, never on this computer.`}</Text>
+        <Input
+          label={`Value for ${ask.name} on ${remote.name}`}
+          labelHidden
+          type="password"
+          placeholder="Paste it here"
+          value={value}
+          onChange={(next) => update(remoteAskValues, (all) => ({ ...all, [key]: next }))}
+          onSubmit={() => answerRemote(remote, ask)}
+        />
+        <Select
+          label={`Where to use ${ask.name}`}
+          labelHidden
+          value={scope}
+          options={remoteScopeOptions(remote, ask.project)}
+          onChange={(next) => update(remoteAskScopes, (all) => ({ ...all, [key]: next }))}
+        />
+        <Row gap="xs" justify="end">
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={read(busy) || remote.status !== 'connected'}
+            onPress={() => act(() => plugin.request('remote.ask.decline', { remoteId: remote.id, id: ask.id }))}
+          >
+            Decline
+          </Button>
+          <Button tone="accent" size="sm" disabled={!cleanValue(value) || read(busy) || remote.status !== 'connected'} onPress={() => answerRemote(remote, ask)}>
+            Save
+          </Button>
+        </Row>
+      </Stack>
+    </Box>
+  )
+}
+
+function RemoteSecretItem({ remote, row }: { remote: RemoteServer; row: RemoteSecret }) {
+  const key = rowKey(remote, row)
+  const online = remote.status === 'connected'
+  const confirming = read(confirmDelete) === key
+  const draft = read(replacing)
+  const isReplacing = draft?.key === key
+  const save = async (): Promise<void> => {
+    const value = cleanValue(read(replacing)?.value ?? '')
+    if (!value) return
+    if (await act(() => plugin.request('remote.secret.save', { remoteId: remote.id, name: row.name, value, project: row.project }))) set(replacing, null)
+  }
+  return (
+    <Stack gap="xs">
+      <Row justify="between" align="center" gap="sm">
+        <Text weight="medium" truncate>
+          <Code>{row.name}</Code>
+        </Text>
+        {confirming ? (
+          <Row gap="xs">
+            <Button size="xs" variant="ghost" onPress={() => set(confirmDelete, null)}>
+              Keep
+            </Button>
+            <Button
+              size="xs"
+              tone="danger"
+              disabled={!online || read(busy)}
+              onPress={async () => {
+                set(confirmDelete, null)
+                await act(() => plugin.request('remote.secret.delete', { remoteId: remote.id, name: row.name, project: row.project }))
+              }}
+            >
+              Delete
+            </Button>
+          </Row>
+        ) : (
+          <Row gap="none" align="center">
+            <IconButton
+              icon="edit"
+              label={`Replace ${row.name}`}
+              variant="ghost"
+              size="xs"
+              disabled={!online}
+              onPress={() => set(replacing, isReplacing ? null : { key, value: '' })}
+            />
+            <IconButton icon="delete" label={`Delete ${row.name}`} variant="ghost" size="xs" disabled={!online} onPress={() => set(confirmDelete, key)} />
+          </Row>
+        )}
+      </Row>
+      <Text size="xs" muted>
+        {row.project ? `Only ${row.project.name}` : 'Every project'} · saved <RelativeTime at={row.updatedAt} />
+      </Text>
+      {row.short ? (
+        <Text size="xs" tone="warning">
+          Too short to hide if a command prints it.
+        </Text>
+      ) : null}
+      {isReplacing && draft ? (
+        <Row gap="xs" align="center">
+          <Input
+            label={`New value for ${row.name}`}
+            labelHidden
+            type="password"
+            placeholder="Paste the new value"
+            value={draft.value}
+            onChange={(value) => set(replacing, { key, value })}
+            onSubmit={save}
+          />
+          <Button size="sm" tone="accent" disabled={!cleanValue(draft.value) || read(busy) || !online} onPress={save}>
+            Replace
+          </Button>
+        </Row>
+      ) : null}
+    </Stack>
+  )
+}
+
+function RemoteAddForm({ remote }: { remote: RemoteServer }) {
+  const typed = read(remoteNewName)
+  const name = normalizeName(typed)
+  const nameError = typed ? nameProblem(name) : null
+  const scope = read(remoteNewScope) ?? GLOBAL
+  const ready = Boolean(name) && !nameError && Boolean(cleanValue(read(remoteNewValue)))
+  return (
+    <Box border radius="md" padding="sm">
+      <Stack gap="sm">
+        <Field label="Name" error={nameError ?? undefined} description={typed && name !== typed && !nameError ? `Saved as ${name}` : undefined}>
+          <Input label="Name" labelHidden placeholder="STRIPE_API_KEY" value={typed} invalid={Boolean(nameError)} onChange={(next) => set(remoteNewName, next)} />
+        </Field>
+        <Field label="Value" description={`Stored on ${remote.name} only.`}>
+          <Input
+            label="Value"
+            labelHidden
+            type="password"
+            placeholder="Paste the secret"
+            value={read(remoteNewValue)}
+            onChange={(next) => set(remoteNewValue, next)}
+            onSubmit={() => saveRemoteNew(remote)}
+          />
+        </Field>
+        <Select label="Use in" value={scope} options={remoteScopeOptions(remote, null)} onChange={(next) => set(remoteNewScope, next)} />
+        <Row gap="xs" justify="end">
+          <Button variant="ghost" size="sm" onPress={closeRemoteForm}>
+            Cancel
+          </Button>
+          <Button tone="accent" size="sm" disabled={!ready || read(busy) || remote.status !== 'connected'} onPress={() => saveRemoteNew(remote)}>
+            Save
+          </Button>
+        </Row>
+      </Stack>
+    </Box>
+  )
+}
+
+function RemoteSection({ remote }: { remote: RemoteServer }) {
+  const status = STATUS[remote.status]
+  const isAdding = read(remoteAdding) === remote.id
+  const unpairing = read(confirmUnpair) === remote.id
+  return (
+    <Stack gap="sm">
+      <Row justify="between" align="center" gap="sm">
+        <Row gap="xs" align="center">
+          <Text size="xs" weight="semibold" muted>{`Server · ${remote.name}`}</Text>
+          <Badge tone={status.tone}>{status.label}</Badge>
+        </Row>
+        {unpairing ? (
+          <Row gap="xs">
+            <Button size="xs" variant="ghost" onPress={() => set(confirmUnpair, null)}>
+              Keep
+            </Button>
+            <Button
+              size="xs"
+              tone="danger"
+              onPress={async () => {
+                set(confirmUnpair, null)
+                await act(() => plugin.request('remote.remove', { id: remote.id }))
+              }}
+            >
+              Unpair
+            </Button>
+          </Row>
+        ) : (
+          <Row gap="none" align="center">
+            <IconButton
+              icon={isAdding ? 'close' : 'add'}
+              label={isAdding ? 'Cancel' : `Add a secret on ${remote.name}`}
+              variant="ghost"
+              size="xs"
+              disabled={remote.status !== 'connected'}
+              onPress={() => (isAdding ? closeRemoteForm() : (closeRemoteForm(), set(remoteAdding, remote.id)))}
+            />
+            {remote.discovered ? null : (
+              <IconButton icon="delete" label={`Unpair ${remote.name}`} variant="ghost" size="xs" onPress={() => set(confirmUnpair, remote.id)} />
+            )}
+          </Row>
+        )}
+      </Row>
+      {remote.problem && remote.status !== 'connected' ? (
+        <Text size="xs" tone={remote.status === 'unauthorized' ? 'danger' : 'warning'}>
+          {remote.problem}
+        </Text>
+      ) : null}
+      {isAdding ? <RemoteAddForm remote={remote} /> : null}
+      {remote.secrets.map((row) => (
+        <RemoteSecretItem key={rowKey(remote, row)} remote={remote} row={row} />
+      ))}
+      {!remote.secrets.length && remote.status === 'connected' && !isAdding ? (
+        <Text size="xs" muted>
+          Nothing stored there yet.
+        </Text>
+      ) : null}
+    </Stack>
+  )
+}
+
+function PairForm() {
+  return (
+    <Box border radius="md" padding="sm">
+      <Stack gap="sm">
+        <Text size="sm">
+          Servers paired in Orca that run purserd show up here on their own. For any other, run <Code>purser pair</Code> on it and paste the line here.
+        </Text>
+        <Input label="Name" placeholder="my-server" value={read(pairName)} onChange={(next) => set(pairName, next)} />
+        <Input
+          label="Connection code"
+          type="password"
+          placeholder="purserd+http://…"
+          value={read(pairCode)}
+          onChange={(next) => set(pairCode, next)}
+          onSubmit={pair}
+        />
+        <Row gap="xs" justify="end">
+          <Button
+            variant="ghost"
+            size="sm"
+            onPress={() => {
+              set(pairing, false)
+              set(pairName, '')
+              set(pairCode, '')
+            }}
+          >
+            Cancel
+          </Button>
+          <Button tone="accent" size="sm" disabled={!read(pairCode).trim() || read(busy)} onPress={pair}>
+            Pair
           </Button>
         </Row>
       </Stack>
@@ -451,6 +802,7 @@ export default function Panel() {
       {current.asks.map((ask) => (
         <AskCard key={ask.id} ask={ask} current={current} />
       ))}
+      {current.remotes.flatMap((remote) => remote.asks.map((ask) => <RemoteAskCard key={askKey(remote, ask)} remote={remote} ask={ask} />))}
 
       {isAdding ? <AddForm current={current} /> : null}
 
@@ -459,7 +811,7 @@ export default function Panel() {
           {current.asks.length || isAdding ? <Separator /> : null}
           <SecretList current={current} />
         </Stack>
-      ) : !current.asks.length && !isAdding ? (
+      ) : !current.asks.length && !isAdding && !current.remotes.length ? (
         <EmptyState
           icon="package"
           title="No secrets yet"
@@ -472,6 +824,29 @@ export default function Panel() {
           ) : null}
         </EmptyState>
       ) : null}
+
+      {current.remotes.map((remote) => (
+        <Stack key={remote.id} gap="sm">
+          <Separator />
+          <RemoteSection remote={remote} />
+        </Stack>
+      ))}
+
+      <Separator />
+      {read(pairing) ? (
+        <PairForm />
+      ) : (
+        <Row justify="start">
+          <Row gap="xs">
+            <Button size="xs" variant="ghost" icon="refresh" disabled={read(busy)} onPress={() => act(() => plugin.request('remote.discover'))}>
+              Look for servers
+            </Button>
+            <Button size="xs" variant="ghost" icon="add" onPress={() => set(pairing, true)}>
+              Pair a server by code
+            </Button>
+          </Row>
+        </Row>
+      )}
     </Stack>
   )
 }

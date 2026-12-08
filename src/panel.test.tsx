@@ -6,7 +6,7 @@ import type { Project, PurserState, SecretRow } from './protocol'
 const clientA: Project = { key: '/work/client-a', name: 'client-a' }
 const clientB: Project = { key: '/work/client-b', name: 'client-b' }
 
-const empty: PurserState = { protection: 'os-keyring', secrets: [], asks: [], currentProject: null, serving: true }
+const empty: PurserState = { protection: 'os-keyring', secrets: [], asks: [], currentProject: null, serving: true, remotes: [] }
 
 function row(name: string, project: Project | null = null): SecretRow {
   const id = project ? `p:${project.name}:${name}` : name
@@ -142,4 +142,81 @@ test('a delete needs a second press', async () => {
   await view.press({ text: 'Delete' })
   assert.deepEqual(deleted, ['NPM_TOKEN'])
   await view.unmount()
+})
+
+// --- Servers running purserd -------------------------------------------------------------------
+
+import type { RemoteServer } from './protocol'
+
+const acme: Project = { key: '/home/dev/Code/acme-api', name: 'acme-api' }
+const server = (extra: Partial<RemoteServer> = {}): RemoteServer => ({
+  id: 'r1',
+  name: 'client-vps',
+  url: 'http://100.64.0.1:7461',
+  discovered: false,
+  status: 'connected',
+  problem: null,
+  secrets: [],
+  asks: [],
+  ...extra
+})
+
+test('an ask from a server says which server, and the answer goes to it', async () => {
+  const sent: unknown[] = []
+  let current: PurserState = {
+    ...empty,
+    currentProject: clientA,
+    remotes: [server({ asks: [{ id: 'a1', name: 'OPENAI_API_KEY', reason: 'to summarise', from: 'Claude Code in acme-api', project: acme, at: 1 }] })]
+  }
+  const host = mockHost({
+    requests: {
+      'state.get': () => current,
+      'remote.secret.save': (input: unknown) => {
+        sent.push(input)
+        current = { ...current, remotes: [server({ secrets: [{ name: 'OPENAI_API_KEY', project: acme, short: false, updatedAt: 1 }] })] }
+        return current
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  assert.ok(view.find({ text: 'client-vps' }))
+  assert.ok(view.find({ text: 'Stored on client-vps only, never on this computer.' }))
+  // The local project in focus is not offered: an answer from a server stays on it.
+  assert.ok(!/client-a/.test(JSON.stringify(view.find({ label: 'Where to use OPENAI_API_KEY' }))))
+
+  await view.type({ label: 'Value for OPENAI_API_KEY on client-vps' }, 'sk-proj-abcdef123456', { submit: true })
+  assert.deepEqual(sent, [{ remoteId: 'r1', name: 'OPENAI_API_KEY', value: 'sk-proj-abcdef123456', project: acme }])
+  assert.ok(view.find({ text: 'Server · client-vps' }))
+  assert.ok(view.find({ label: 'Replace OPENAI_API_KEY' }))
+})
+
+test('a server is paired with the code purser pair prints', async () => {
+  const sent: unknown[] = []
+  let current: PurserState = empty
+  const host = mockHost({
+    requests: {
+      'state.get': () => current,
+      'remote.add': (input: unknown) => {
+        sent.push(input)
+        current = { ...current, remotes: [server({ status: 'connecting' })] }
+        return current
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  await view.press({ text: 'Pair a server by code' })
+  await view.type({ label: 'Name' }, 'client-vps')
+  await view.type({ label: 'Connection code' }, `purserd+http://100.64.0.1:7461#${'a'.repeat(64)}`, { submit: true })
+  assert.deepEqual(sent, [{ name: 'client-vps', code: `purserd+http://100.64.0.1:7461#${'a'.repeat(64)}` }])
+  assert.ok(view.find({ text: 'Server · client-vps' }))
+  assert.equal(view.find({ label: 'Connection code' }), null)
+})
+
+test('an offline server says so and cannot take new secrets', async () => {
+  const host = mockHost({
+    requests: { 'state.get': () => ({ ...empty, remotes: [server({ status: 'offline', problem: 'connect ECONNREFUSED' })] }) }
+  })
+  const view = await mount(panel, { host })
+  assert.ok(view.find({ text: 'Offline' }))
+  assert.ok(view.find({ text: 'connect ECONNREFUSED' }))
 })

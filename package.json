@@ -1,6 +1,6 @@
 {
   "name": "orca-purser",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Orca plugin: paste API keys into a masked field instead of the chat; agents use them by name and never see the values.",
   "license": "MIT",

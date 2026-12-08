@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "purser",
   "name": "Purser",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "execution": "trusted-worker",
   "description": "Paste API keys into a masked field instead of the chat. Claude Code, Codex and other agents use them by name, per project, and never see the values.",
   "icon": "images/icon.png",
